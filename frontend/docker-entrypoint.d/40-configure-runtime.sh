@@ -9,7 +9,18 @@ API_BASE_VALUE="${VITE_API_BASE_URL:-${API_BASE_URL:-}}"
 # Inject runtime API base URL into index.html <meta name="smm-api-base-url"> so
 # changing Render environment variables works without rebuilding the Docker image.
 if [ -n "$API_BASE_VALUE" ] && [ -f /usr/share/nginx/html/index.html ]; then
-  ESCAPED_API_BASE=$(printf '%s' "$API_BASE_VALUE" | sed -e 's/&/\&amp;/g' -e 's/"/\&quot;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/|/\\|/g')
+  CLEAN_API_BASE=$(printf '%s' "$API_BASE_VALUE" | sed -e 's#/*$##')
+  case "$CLEAN_API_BASE" in
+    http://*|https://*)
+      # If set to bare backend origin without a path (e.g. https://backend.onrender.com), append /api
+      NO_SCHEME="${CLEAN_API_BASE#*://}"
+      case "$NO_SCHEME" in
+        */*) ;;
+        *) CLEAN_API_BASE="${CLEAN_API_BASE}/api" ;;
+      esac
+      ;;
+  esac
+  ESCAPED_API_BASE=$(printf '%s' "$CLEAN_API_BASE" | sed -e 's/&/\&amp;/g' -e 's/"/\&quot;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/|/\\|/g')
   sed -i "s|<meta name=\"smm-api-base-url\" content=\"[^\"]*\"|<meta name=\"smm-api-base-url\" content=\"${ESCAPED_API_BASE}\"|g" /usr/share/nginx/html/index.html
 fi
 

@@ -1,11 +1,28 @@
 import axios from "axios";
 
+export function normalizeApiBaseUrl(raw) {
+  const trimmed = (raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "/api";
+  if (trimmed === "/api" || trimmed.endsWith("/api")) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.pathname === "/" || parsed.pathname === "") {
+        return `${parsed.origin}/api`;
+      }
+    } catch {
+      // Keep trimmed value if URL parsing fails
+    }
+  }
+  return trimmed;
+}
+
 const runtimeApiBaseUrl =
   typeof document !== "undefined"
     ? document.querySelector('meta[name="smm-api-base-url"]')?.getAttribute("content")?.trim()
     : "";
 
-const API_BASE_URL = runtimeApiBaseUrl || import.meta.env.VITE_API_BASE_URL || "/api";
+const API_BASE_URL = normalizeApiBaseUrl(runtimeApiBaseUrl || import.meta.env.VITE_API_BASE_URL || "/api");
 
 // Keep auth tokens isolated; NEVER store financial records in localStorage.
 const ACCESS_KEY = "smm_access_token";
@@ -91,6 +108,9 @@ export function extractErrorMessage(err, fallback = "Something went wrong. Pleas
     const val = data[firstKey];
     if (Array.isArray(val)) return `${firstKey}: ${val.join(" ")}`;
     if (typeof val === "string") return val;
+  }
+  if (typeof data === "string" && err?.response?.status) {
+    return `Server returned HTTP ${err.response.status}. Check backend API URL configuration.`;
   }
   return fallback;
 }

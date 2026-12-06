@@ -547,6 +547,20 @@ class AuthImportsReportsTests(TestCase):
         cust_row.refresh_from_db()
         self.assertIsNone(cust_row.user)
 
+        # Root-level compatibility path (if VITE_API_BASE_URL omits /api) works identically
+        from django.urls import reverse
+
+        self.assertEqual(reverse("auth-login"), "/api/auth/login/")
+        compat_login = self.client.post(
+            "/auth/login/",
+            {"username": "9392122345", "password": "cust_secret_99"},
+            format="json",
+        )
+        self.assertEqual(compat_login.status_code, 200)
+        compat_client = APIClient()
+        compat_client.credentials(HTTP_AUTHORIZATION=f"Bearer {compat_login.json()['access']}")
+        self.assertEqual(compat_client.get("/portal/me/").status_code, 200)
+
         # Inactive customer user is blocked cleanly
         testuser.is_active = False
         testuser.save(update_fields=["is_active"])

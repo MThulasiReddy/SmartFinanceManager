@@ -13,23 +13,30 @@ def health_check(request):
     return Response({"status": "ok", "service": "Smart Money Manager API"})
 
 
+api_urlpatterns = [
+    path("health/", health_check, name="health-check"),
+    path("auth/", include("apps.accounts.urls")),
+    path("portal/", include("apps.customers.portal_urls")),
+    path("customers/", include("apps.customers.urls")),
+    path("loans/", include("apps.loans.urls")),
+    path("interest/", include("apps.interest.urls")),
+    path("payments/", include("apps.payments.urls")),
+    path("transactions/", include("apps.transactions.urls")),
+    path("cashbook/", include("apps.cashbook.urls")),
+    path("trust-scores/", include("apps.trust_score.urls")),
+    path("reminders/", include("apps.reminders.urls")),
+    path("analytics/", include("apps.analytics.urls")),
+    path("reports/", include("apps.reports.urls")),
+    path("imports/", include("apps.imports.urls")),
+    path("audit-logs/", include("apps.audit_logs.urls")),
+]
+
+
 urlpatterns = [
     path("admin/", admin.site.urls),
-    path("api/health/", health_check, name="health-check"),
-    path("api/auth/", include("apps.accounts.urls")),
-    path("api/portal/", include("apps.customers.portal_urls")),
-    path("api/customers/", include("apps.customers.urls")),
-    path("api/loans/", include("apps.loans.urls")),
-    path("api/interest/", include("apps.interest.urls")),
-    path("api/payments/", include("apps.payments.urls")),
-    path("api/transactions/", include("apps.transactions.urls")),
-    path("api/cashbook/", include("apps.cashbook.urls")),
-    path("api/trust-scores/", include("apps.trust_score.urls")),
-    path("api/reminders/", include("apps.reminders.urls")),
-    path("api/analytics/", include("apps.analytics.urls")),
-    path("api/reports/", include("apps.reports.urls")),
-    path("api/imports/", include("apps.imports.urls")),
-    path("api/audit-logs/", include("apps.audit_logs.urls")),
+    path("api/", include(api_urlpatterns)),
+    # Compatibility routes when a deployment omits the trailing /api in VITE_API_BASE_URL
+    path("", include((api_urlpatterns, "api_compat"), namespace="api_compat")),
 ]
 
 if settings.DEBUG:
