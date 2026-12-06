@@ -199,21 +199,34 @@ class LoanCreateSerializer(serializers.ModelSerializer):
 
 
 class LoanUpdateSerializer(serializers.ModelSerializer):
-    change_reason = serializers.CharField(min_length=3, write_only=True)
+    change_reason = serializers.CharField(required=False, allow_blank=True, default="", write_only=True)
 
     class Meta:
         model = Loan
         fields = [
+            "customer",
+            "principal_amount",
+            "loan_start_date",
             "interest_rate",
             "monthly_interest_amount",
             "total_repayment_amount",
+            "fixed_interest_amount",
             "due_date",
             "repayment_schedule",
             "custom_period_days",
             "agreed_repayment_amount",
             "agreement_notes",
+            "status",
             "change_reason",
         ]
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        is_super = bool(request and request.user and request.user.is_superuser)
+        reason = (attrs.get("change_reason") or "").strip()
+        if not is_super and len(reason) < 3:
+            raise serializers.ValidationError({"change_reason": "Please provide a reason for the change (at least 3 characters)."})
+        return attrs
 
 
 class LoanRenewalSerializer(serializers.ModelSerializer):

@@ -316,32 +316,84 @@ def create_loan(
         return loan
 
 
-def update_loan_terms(*, loan: Loan, validated_data: dict, change_reason: str, user=None, request=None) -> Loan:
+def update_loan_terms(*, loan: Loan, validated_data: dict, change_reason: str = "", user=None, request=None) -> Loan:
     today = timezone.localdate()
+    effective_reason = (change_reason or "").strip() or "Modified by superuser."
     with transaction.atomic():
         before_state = _loan_terms_snapshot(loan)
-        lock_historical_accrual_up_to(
-            loan,
-            lock_until_date=today,
-            user=user,
-            reason=f"Locked prior to loan edit: {change_reason}",
-        )
+        before_status = loan.status
+        before_principal = loan.principal_amount
+        before_start = loan.loan_start_date
+        before_due = loan.due_date
+        before_schedule = loan.repayment_schedule
+        before_customer = loan.customer
 
+        has_principal_or_start_edit = any(
+            k in validated_data for k in ("principal_amount", "loan_start_date", "customer", "status")
+        )
+        if not has_principal_or_start_edit:
+            lock_historical_accrual_up_to(
+                loan,
+                lock_until_date=today,
+                user=user,
+                reason=f"Locked prior to loan edit: {effective_reason}",
+            )
+
+        explicit_status = validated_data.get("status")
         for field, value in validated_data.items():
             setattr(loan, field, value)
 
         if loan.loan_type == Loan.LoanType.INTEREST_BASED:
-            if "interest_rate" in validated_data and "monthly_interest_amount" not in validated_data and loan.interest_rate is not None:
+            if (
+                ("interest_rate" in validated_data or "principal_amount" in validated_data)
+                and "monthly_interest_amount" not in validated_data
+                and loan.interest_rate is not None
+            ):
                 loan.monthly_interest_amount = round_money(loan.principal_amount * (loan.interest_rate / HUNDRED))
             elif "monthly_interest_amount" in validated_data and loan.monthly_interest_amount is not None and loan.principal_amount > ZERO:
                 loan.interest_rate = ((loan.monthly_interest_amount / loan.principal_amount) * HUNDRED).quantize(Decimal("0.0001"))
 
-        if loan.loan_type == Loan.LoanType.FINANCE and "total_repayment_amount" in validated_data:
-            if loan.total_repayment_amount is not None:
+        if loan.loan_type == Loan.LoanType.FINANCE:
+            if "fixed_interest_amount" in validated_data and "total_repayment_amount" not in validated_data and loan.fixed_interest_amount is not None:
+                loan.total_repayment_amount = round_money(loan.principal_amount + loan.fixed_interest_amount)
+            elif loan.total_repayment_amount is not None and (
+                "total_repayment_amount" in validated_data or "principal_amount" in validated_data
+            ):
                 loan.fixed_interest_amount = round_money(loan.total_repayment_amount - loan.principal_amount)
+
+        if explicit_status in (Loan.Status.CLOSED, Loan.Status.CANCELLED):
+            loan.closed_at = loan.closed_at or today
+        elif explicit_status:
+            loan.closed_at = None
 
         loan.full_clean()
         loan.save()
+
+        # Keep linked disbursement transaction, cashbook entry, and customer links consistent when superuser edits core loan fields
+        if loan.principal_amount != before_principal or loan.loan_start_date != before_start:
+            FinancialTransaction.objects.filter(
+                loan=loan,
+                transaction_type=FinancialTransaction.TransactionType.LOAN_DISBURSEMENT,
+            ).update(
+                debit_amount=loan.principal_amount,
+                principal_delta=loan.principal_amount,
+                transaction_date=loan.loan_start_date,
+            )
+            CashbookEntry.objects.filter(
+                loan=loan,
+                entry_type=CashbookEntry.EntryType.LOAN_DISBURSEMENT,
+            ).update(
+                amount=loan.principal_amount,
+                entry_date=loan.loan_start_date,
+            )
+
+        if loan.customer_id != before_customer.id:
+            from apps.payments.models import Payment
+
+            Payment.objects.filter(loan=loan).update(customer=loan.customer)
+            FinancialTransaction.objects.filter(loan=loan).update(customer=loan.customer)
+            CashbookEntry.objects.filter(loan=loan).update(customer=loan.customer)
+            recalculate_customer_trust_score(before_customer, reason=f"Loan {loan.loan_code} moved to another customer.", changed_by=user)
 
         latest_version = loan.agreement_versions.order_by("-version").values_list("version", flat=True).first() or 0
         LoanAgreement.objects.create(
@@ -349,7 +401,7 @@ def update_loan_terms(*, loan: Loan, validated_data: dict, change_reason: str, u
             version=latest_version + 1,
             terms_snapshot=_loan_terms_snapshot(loan),
             effective_from=today,
-            change_reason=change_reason,
+            change_reason=effective_reason,
             changed_by=user,
         )
 
@@ -358,15 +410,35 @@ def update_loan_terms(*, loan: Loan, validated_data: dict, change_reason: str, u
             action=AuditLog.Action.UPDATE,
             entity_type="Loan",
             entity_id=str(loan.id),
-            description=f"Updated loan {loan.loan_code} terms: {change_reason}",
-            before_state=before_state,
-            after_state=_loan_terms_snapshot(loan),
+            description=f"Updated loan {loan.loan_code} terms: {effective_reason}",
+            before_state={**before_state, "status": before_status},
+            after_state={**_loan_terms_snapshot(loan), "status": loan.status},
             request=request,
         )
+        from apps.payments.models import Payment
         from apps.payments.services import _reallocate_schedule_items_for_loan
 
-        _reallocate_schedule_items_for_loan(loan)
-        return refresh_loan_status(loan)
+        if (
+            (loan.loan_start_date != before_start or loan.due_date != before_due or loan.repayment_schedule != before_schedule)
+            and not loan.payments.filter(status=Payment.Status.CONFIRMED).exists()
+        ):
+            loan.schedule_items.all().delete()
+            generate_loan_schedule(loan)
+        else:
+            _reallocate_schedule_items_for_loan(loan)
+
+        if loan.customer_id != before_customer.id or loan.principal_amount != before_principal:
+            recalculate_customer_trust_score(loan.customer, reason=f"Loan {loan.loan_code} modified.", changed_by=user)
+
+        if explicit_status in (Loan.Status.CLOSED, Loan.Status.CANCELLED):
+            return loan
+        if not explicit_status and before_status in (Loan.Status.CLOSED, Loan.Status.CANCELLED) and loan.status in (Loan.Status.CLOSED, Loan.Status.CANCELLED):
+            return loan
+        refreshed = refresh_loan_status(loan)
+        if explicit_status == Loan.Status.MATURED and refreshed.status not in (Loan.Status.CLOSED, Loan.Status.MATURED):
+            refreshed.status = Loan.Status.MATURED
+            refreshed.save(update_fields=["status", "updated_at"])
+        return refreshed
 
 
 def classify_legacy_loan(
@@ -872,3 +944,94 @@ def build_loan_agreement_timeline(loan: Loan, as_of_date: datetime.date | None =
             }
         )
     return timeline
+
+
+def delete_loan(*, loan: Loan, user=None, request=None) -> dict:
+    """
+    Permanently delete a loan and all dependent ledger, cashbook, payment, and schedule records.
+    Intended strictly for superusers.
+    """
+    from django.db.models import Q
+    from apps.imports.models import ImportRow
+    from apps.payments.models import Payment, PaymentAllocation, Receipt
+    from apps.reminders.models import ReminderHistory
+
+    with transaction.atomic():
+        locked_loan = Loan.objects.select_for_update().select_related("customer").get(pk=loan.pk)
+        customer = locked_loan.customer
+        loan_id = str(locked_loan.id)
+        loan_code = locked_loan.loan_code
+        principal_amount = str(locked_loan.principal_amount)
+
+        payment_ids = list(Payment.objects.filter(loan=locked_loan).values_list("id", flat=True))
+        txn_ids = list(
+            FinancialTransaction.objects.filter(
+                Q(loan=locked_loan) | Q(payment_id__in=payment_ids)
+            ).values_list("id", flat=True)
+        )
+        cb_ids = list(
+            CashbookEntry.objects.filter(
+                Q(loan=locked_loan) | Q(payment_id__in=payment_ids) | Q(financial_transaction_id__in=txn_ids)
+            ).values_list("id", flat=True)
+        )
+
+        ImportRow.objects.filter(
+            Q(created_loan=locked_loan)
+            | Q(created_payment_id__in=payment_ids)
+            | Q(created_transaction_id__in=txn_ids)
+        ).update(
+            created_loan=None,
+            created_payment=None,
+            created_transaction=None,
+        )
+        ReminderHistory.objects.filter(loan=locked_loan).update(loan=None)
+
+        if cb_ids:
+            CashbookEntry.objects.filter(reversed_by_entry_id__in=cb_ids).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(id__in=cb_ids).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(id__in=cb_ids).delete()
+
+        if txn_ids:
+            FinancialTransaction.objects.filter(reverses_transaction_id__in=txn_ids).update(reverses_transaction=None)
+            FinancialTransaction.objects.filter(id__in=txn_ids).update(reverses_transaction=None)
+            FinancialTransaction.objects.filter(id__in=txn_ids).delete()
+
+        if payment_ids:
+            Receipt.objects.filter(payment_id__in=payment_ids).delete()
+            PaymentAllocation.objects.filter(Q(loan=locked_loan) | Q(payment_id__in=payment_ids)).delete()
+            Payment.objects.filter(parent_payment_id__in=payment_ids).update(parent_payment=None)
+            Payment.objects.filter(id__in=payment_ids).update(parent_payment=None)
+            Payment.objects.filter(id__in=payment_ids).delete()
+        else:
+            PaymentAllocation.objects.filter(loan=locked_loan).delete()
+
+        locked_loan.delete()
+
+        recalculate_customer_trust_score(
+            customer,
+            reason=f"Trust score recalculated after deletion of loan {loan_code}.",
+            changed_by=user,
+        )
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.DELETE,
+            entity_type="Loan",
+            entity_id=loan_id,
+            description=(
+                f"Superuser deleted loan {loan_code} (₹{principal_amount}) with "
+                f"{len(payment_ids)} payment(s), {len(txn_ids)} transaction(s), {len(cb_ids)} cashbook entry(ies)."
+            ),
+            before_state={
+                "loan_code": loan_code,
+                "customer_id": str(customer.id),
+                "principal_amount": principal_amount,
+            },
+            request=request,
+        )
+        return {
+            "loan_id": loan_id,
+            "loan_code": loan_code,
+            "deleted_payments": len(payment_ids),
+            "deleted_transactions": len(txn_ids),
+            "deleted_cashbook_entries": len(cb_ids),
+        }

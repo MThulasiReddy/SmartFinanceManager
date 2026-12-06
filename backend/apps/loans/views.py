@@ -34,6 +34,7 @@ from .services import (
     check_customer_exposure,
     classify_legacy_loan,
     create_loan,
+    delete_loan,
     generate_loan_schedule,
     mark_loan_matured,
     refresh_loan_status,
@@ -63,7 +64,7 @@ class LoanViewSet(viewsets.ModelViewSet):
     filterset_class = LoanFilter
     search_fields = ["loan_code", "customer__full_name", "customer__customer_code", "customer__primary_mobile"]
     ordering_fields = ["loan_start_date", "due_date", "principal_amount", "created_at"]
-    http_method_names = ["get", "post", "patch", "head", "options"]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_serializer_class(self):
         if self.action == "create":
@@ -89,15 +90,21 @@ class LoanViewSet(viewsets.ModelViewSet):
 
     def partial_update(self, request, *args, **kwargs):
         loan = self.get_object()
-        if loan.status in (Loan.Status.CLOSED, Loan.Status.CANCELLED):
+        if loan.status in (Loan.Status.CLOSED, Loan.Status.CANCELLED) and not request.user.is_superuser:
             return Response(
                 {"detail": "Closed or cancelled loans cannot have their terms modified."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        serializer = LoanUpdateSerializer(loan, data=request.data, partial=True)
+        serializer = LoanUpdateSerializer(loan, data=request.data, partial=True, context={"request": request})
         serializer.is_valid(raise_exception=True)
         d = dict(serializer.validated_data)
-        reason = d.pop("change_reason")
+        superuser_only_fields = {"customer", "principal_amount", "loan_start_date", "fixed_interest_amount", "status"}
+        if not request.user.is_superuser and any(k in d for k in superuser_only_fields):
+            return Response(
+                {"detail": "Only a superuser can modify core loan fields (principal, start date, customer, or status)."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        reason = d.pop("change_reason", "")
         updated_loan = update_loan_terms(
             loan=loan,
             validated_data=d,
@@ -106,6 +113,19 @@ class LoanViewSet(viewsets.ModelViewSet):
             request=request,
         )
         return Response(LoanSerializer(updated_loan).data)
+
+    def destroy(self, request, *args, **kwargs):
+        if not request.user.is_superuser:
+            return Response(
+                {"detail": "Only a superuser can permanently delete loans."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        loan = self.get_object()
+        summary = delete_loan(loan=loan, user=request.user, request=request)
+        return Response(
+            {"detail": f"Loan {summary['loan_code']} deleted successfully.", **summary},
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["get"])
     def details(self, request, pk=None):

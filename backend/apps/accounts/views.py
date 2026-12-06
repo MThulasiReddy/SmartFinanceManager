@@ -72,7 +72,7 @@ class ProfileView(generics.RetrieveUpdateAPIView):
 
     def update(self, request, *args, **kwargs):
         # Customers may view their profile via /me/ but cannot alter business exposure settings
-        if getattr(request.user, "role", None) == User.Role.CUSTOMER:
+        if not request.user.is_superuser and getattr(request.user, "role", None) == User.Role.CUSTOMER:
             return Response(
                 {"detail": "Customers cannot edit business settings."},
                 status=status.HTTP_403_FORBIDDEN,
@@ -117,9 +117,86 @@ class ChangePasswordView(APIView):
 
 
 class StaffManagementViewSet(viewsets.ModelViewSet):
-    """Manage internal Admin and Staff accounts (multiple admins supported)."""
+    """Manage Admin, Staff, and (for superusers) all user accounts."""
 
     queryset = User.objects.filter(role__in=[User.Role.ADMIN, User.Role.STAFF])
     serializer_class = StaffUserSerializer
     permission_classes = [IsAdminRole]
     search_fields = ["username", "full_name", "email", "phone_number"]
+
+    def get_queryset(self):
+        if self.request.user.is_superuser and (
+            self.request.query_params.get("all_users") == "true" or self.action != "list"
+        ):
+            return User.objects.all().order_by("username")
+        return User.objects.filter(role__in=[User.Role.ADMIN, User.Role.STAFF]).order_by("username")
+
+    def perform_create(self, serializer):
+        created_user = serializer.save()
+        log_audit_event(
+            actor=self.request.user,
+            action=AuditLog.Action.CREATE,
+            entity_type="User",
+            entity_id=str(created_user.id),
+            description=f"Created user '{created_user.username}' (role={created_user.role}, superuser={created_user.is_superuser}).",
+            after_state={
+                "username": created_user.username,
+                "role": created_user.role,
+                "is_superuser": created_user.is_superuser,
+                "is_active": created_user.is_active,
+            },
+            request=self.request,
+        )
+
+    def perform_update(self, serializer):
+        target = self.get_object()
+        if not self.request.user.is_superuser and target.is_superuser:
+            from rest_framework.exceptions import PermissionDenied
+
+            raise PermissionDenied("Only a superuser can modify a superuser account.")
+        before = {
+            "role": target.role,
+            "is_superuser": target.is_superuser,
+            "is_active": target.is_active,
+        }
+        updated_user = serializer.save()
+        log_audit_event(
+            actor=self.request.user,
+            action=AuditLog.Action.UPDATE,
+            entity_type="User",
+            entity_id=str(updated_user.id),
+            description=f"Updated user '{updated_user.username}' (role={updated_user.role}, superuser={updated_user.is_superuser}).",
+            before_state=before,
+            after_state={
+                "role": updated_user.role,
+                "is_superuser": updated_user.is_superuser,
+                "is_active": updated_user.is_active,
+            },
+            request=self.request,
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        target = self.get_object()
+        if str(target.pk) == str(request.user.pk):
+            return Response(
+                {"detail": "You cannot delete your own signed-in account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if target.is_superuser and not request.user.is_superuser:
+            return Response(
+                {"detail": "Only a superuser can delete another superuser account."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        username = target.username
+        target_id = str(target.id)
+        role = target.role
+        target.delete()
+        log_audit_event(
+            actor=request.user,
+            action=AuditLog.Action.DELETE,
+            entity_type="User",
+            entity_id=target_id,
+            description=f"Deleted user account '{username}' ({role}).",
+            request=request,
+        )
+        return Response({"detail": f"User '{username}' deleted."}, status=status.HTTP_200_OK)

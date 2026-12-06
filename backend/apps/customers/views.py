@@ -300,10 +300,62 @@ class CustomerViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(customer).data)
 
     def destroy(self, request, *args, **kwargs):
-        return Response(
-            {"detail": "Customers cannot be permanently deleted. Change status to INACTIVE instead."},
-            status=status.HTTP_405_METHOD_NOT_ALLOWED,
-        )
+        if not request.user.is_superuser:
+            return Response(
+                {"detail": "Customers cannot be permanently deleted. Change status to INACTIVE instead."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        from apps.cashbook.models import CashbookEntry
+        from apps.imports.models import ImportRow
+        from apps.loans.services import delete_loan
+        from apps.payments.models import Payment, PaymentAllocation, Receipt
+        from apps.transactions.models import FinancialTransaction
+
+        customer = self.get_object()
+        with transaction.atomic():
+            cust_id = str(customer.id)
+            cust_code = customer.customer_code
+            cust_name = customer.full_name
+            portal_user = customer.user
+
+            for loan in list(customer.loans.all()):
+                delete_loan(loan=loan, user=request.user, request=request)
+
+            stray_cb_ids = list(CashbookEntry.objects.filter(customer=customer).values_list("id", flat=True))
+            if stray_cb_ids:
+                CashbookEntry.objects.filter(reversed_by_entry_id__in=stray_cb_ids).update(reversed_by_entry=None)
+                CashbookEntry.objects.filter(id__in=stray_cb_ids).update(reversed_by_entry=None)
+                CashbookEntry.objects.filter(id__in=stray_cb_ids).delete()
+
+            stray_txn_ids = list(FinancialTransaction.objects.filter(customer=customer).values_list("id", flat=True))
+            if stray_txn_ids:
+                FinancialTransaction.objects.filter(reverses_transaction_id__in=stray_txn_ids).update(reverses_transaction=None)
+                FinancialTransaction.objects.filter(id__in=stray_txn_ids).update(reverses_transaction=None)
+                FinancialTransaction.objects.filter(id__in=stray_txn_ids).delete()
+
+            stray_pay_ids = list(Payment.objects.filter(customer=customer).values_list("id", flat=True))
+            if stray_pay_ids:
+                Receipt.objects.filter(payment_id__in=stray_pay_ids).delete()
+                PaymentAllocation.objects.filter(payment_id__in=stray_pay_ids).delete()
+                Payment.objects.filter(parent_payment_id__in=stray_pay_ids).update(parent_payment=None)
+                Payment.objects.filter(id__in=stray_pay_ids).update(parent_payment=None)
+                Payment.objects.filter(id__in=stray_pay_ids).delete()
+
+            ImportRow.objects.filter(created_customer=customer).update(created_customer=None)
+            customer.delete()
+            if portal_user and portal_user.role == User.Role.CUSTOMER and not portal_user.is_superuser:
+                portal_user.delete()
+
+            log_audit_event(
+                actor=request.user,
+                action=AuditLog.Action.DELETE,
+                entity_type="Customer",
+                entity_id=cust_id,
+                description=f"Superuser deleted customer {cust_code} ({cust_name}).",
+                before_state={"customer_code": cust_code, "full_name": cust_name},
+                request=request,
+            )
+        return Response({"detail": f"Customer {cust_code} ({cust_name}) deleted."}, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["get"])
     def profile(self, request, pk=None):

@@ -11,6 +11,7 @@ import {
   Phone,
   PlusCircle,
   ShieldAlert,
+  Trash2,
 } from "lucide-react";
 
 import { Badge, Card, CardContent } from "@/components/ui/Card";
@@ -34,7 +35,7 @@ import { paymentService } from "@/services/paymentService";
 export default function CustomerDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { isAdmin } = useAuth();
+  const { isAdmin, isSuperuser } = useAuth();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
@@ -82,6 +83,19 @@ export default function CustomerDetailPage() {
     onError: (err) => showToast(extractErrorMessage(err), "error"),
   });
 
+  const deleteCustomerMutation = useMutation({
+    mutationFn: () => customerService.deleteCustomer(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["customers"] });
+      queryClient.invalidateQueries({ queryKey: ["loans"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      queryClient.invalidateQueries({ queryKey: ["deadlines"] });
+      showToast("Customer deleted.");
+      navigate("/customers", { replace: true });
+    },
+    onError: (err) => showToast(extractErrorMessage(err), "error"),
+  });
+
   if (isLoading) return <CardSkeleton count={4} />;
   if (!data?.customer) return <p className="text-sm text-red-600">Customer not found.</p>;
 
@@ -105,13 +119,27 @@ export default function CustomerDetailPage() {
         <Button variant="ghost" size="sm" onClick={() => navigate("/customers")}>
           <ArrowLeft className="h-4 w-4" /> Customers
         </Button>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => setWaOpen(true)}>
             <MessageCircle className="h-4 w-4 text-emerald-600" /> Remind
           </Button>
           {isAdmin && (
             <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
               <Edit3 className="h-4 w-4" /> Edit
+            </Button>
+          )}
+          {isSuperuser && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-red-200 text-red-600 hover:bg-red-50"
+              loading={deleteCustomerMutation.isPending}
+              onClick={() => {
+                if (!window.confirm(`Permanently delete customer '${customer.full_name}' (${customer.customer_code}) and all linked loans/history?`)) return;
+                deleteCustomerMutation.mutate();
+              }}
+            >
+              <Trash2 className="h-4 w-4" /> Delete
             </Button>
           )}
         </div>

@@ -8,7 +8,7 @@ from apps.core.permissions import IsAdminOrStaffReadOnly, IsAdminRole
 from .models import Payment, Receipt
 from .receipt_pdf import build_receipt_pdf_bytes
 from .serializers import PaymentCorrectionSerializer, PaymentCreateSerializer, PaymentSerializer
-from .services import record_payment, reverse_or_correct_payment
+from .services import delete_payment, record_payment, reverse_or_correct_payment, update_payment
 
 
 class PaymentFilter(df_filters.FilterSet):
@@ -34,7 +34,27 @@ class PaymentViewSet(viewsets.ModelViewSet):
         "loan__loan_code",
     ]
     ordering_fields = ["payment_date", "total_amount", "created_at"]
-    http_method_names = ["get", "post", "head", "options"]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+
+    def partial_update(self, request, *args, **kwargs):
+        if not request.user.is_superuser:
+            return Response(
+                {"detail": "Only a superuser can edit recorded payments directly."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        payment = self.get_object()
+        updated = update_payment(payment=payment, data=request.data, user=request.user, request=request)
+        return Response(PaymentSerializer(updated).data)
+
+    def destroy(self, request, *args, **kwargs):
+        if not request.user.is_superuser:
+            return Response(
+                {"detail": "Only a superuser can delete recorded payments."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        payment = self.get_object()
+        summary = delete_payment(payment=payment, user=request.user, request=request)
+        return Response({"detail": f"Payment {summary['payment_reference']} deleted.", **summary}, status=status.HTTP_200_OK)
 
     def get_serializer_class(self):
         if self.action == "create":

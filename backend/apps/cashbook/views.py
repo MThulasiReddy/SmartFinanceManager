@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 from apps.audit_logs.models import AuditLog
 from apps.audit_logs.services import log_audit_event
 from apps.core.decimal_utils import ZERO
-from apps.core.permissions import IsAdminOrStaffReadOnly, IsAdminRole
+from apps.core.permissions import IsAdminOrStaffReadOnly, IsAdminRole, IsSuperuser
 from .models import CashbookEntry
 from .services import compute_cashbook_summary
 
@@ -157,3 +157,63 @@ class CashbookSummaryView(APIView):
                 "entries": CashbookEntrySerializer(entries, many=True).data,
             }
         )
+
+
+class CashbookDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """Retrieve, edit, or delete cashbook entries (strictly superuser-only for modify/delete)."""
+
+    queryset = CashbookEntry.objects.select_related("customer", "loan").all()
+    serializer_class = CashbookEntrySerializer
+    permission_classes = [IsSuperuser]
+
+    def partial_update(self, request, *args, **kwargs):
+        from decimal import Decimal, InvalidOperation
+
+        entry = self.get_object()
+        before = {"amount": str(entry.amount), "entry_date": entry.entry_date.isoformat(), "description": entry.description}
+        data = request.data
+        try:
+            if "entry_date" in data and data["entry_date"]:
+                entry.entry_date = datetime.date.fromisoformat(str(data["entry_date"]))
+            if "amount" in data and data["amount"] is not None:
+                amt = Decimal(str(data["amount"]))
+                if amt <= ZERO:
+                    return Response({"detail": "Amount must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
+                entry.amount = amt
+        except (ValueError, InvalidOperation) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        for key in ("entry_type", "flow_direction", "payment_mode", "description", "reference_number", "is_reversed"):
+            if key in data:
+                setattr(entry, key, data[key])
+        entry.save()
+        log_audit_event(
+            actor=request.user,
+            action=AuditLog.Action.UPDATE,
+            entity_type="CashbookEntry",
+            entity_id=str(entry.id),
+            description=f"Superuser edited cashbook entry ({entry.entry_type}): ₹{entry.amount}",
+            before_state=before,
+            after_state={"amount": str(entry.amount), "entry_date": str(entry.entry_date), "description": entry.description},
+            request=request,
+        )
+        return Response(CashbookEntrySerializer(entry).data)
+
+    def destroy(self, request, *args, **kwargs):
+        entry = self.get_object()
+        entry_id = str(entry.id)
+        desc = entry.description
+        amt = str(entry.amount)
+        with transaction.atomic():
+            CashbookEntry.objects.filter(reversed_by_entry=entry).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(pk=entry.pk).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(pk=entry.pk).delete()
+            log_audit_event(
+                actor=request.user,
+                action=AuditLog.Action.DELETE,
+                entity_type="CashbookEntry",
+                entity_id=entry_id,
+                description=f"Superuser deleted cashbook entry '{desc}' (₹{amt}).",
+                request=request,
+            )
+        return Response({"detail": "Cashbook entry deleted."}, status=status.HTTP_200_OK)

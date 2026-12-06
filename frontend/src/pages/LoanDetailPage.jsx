@@ -9,8 +9,10 @@ import {
   FileDown,
   IndianRupee,
   MessageCircle,
+  Pencil,
   RefreshCw,
   SlidersHorizontal,
+  Trash2,
 } from "lucide-react";
 
 import { Badge, Card, CardContent } from "@/components/ui/Card";
@@ -32,7 +34,7 @@ import { saveBlobFile } from "@/services/financeModulesService";
 export default function LoanDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { isAdmin } = useAuth();
+  const { isAdmin, isSuperuser } = useAuth();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
@@ -43,11 +45,24 @@ export default function LoanDetailPage() {
   const [adjOpen, setAdjOpen] = useState(false);
   const [classifyOpen, setClassifyOpen] = useState(false);
   const [correctPayment, setCorrectPayment] = useState(null);
+  const [editPayment, setEditPayment] = useState(null);
 
+  const [editPrincipal, setEditPrincipal] = useState("");
+  const [editStartDate, setEditStartDate] = useState("");
+  const [editStatus, setEditStatus] = useState("");
   const [editRate, setEditRate] = useState("");
   const [editTotalRepay, setEditTotalRepay] = useState("");
   const [editDueDate, setEditDueDate] = useState("");
+  const [editNotes, setEditNotes] = useState("");
   const [editReason, setEditReason] = useState("");
+
+  const [epDate, setEpDate] = useState("");
+  const [epAmount, setEpAmount] = useState("");
+  const [epMode, setEpMode] = useState("CASH");
+  const [epCategory, setEpCategory] = useState("INTEREST");
+  const [epMonthsLabel, setEpMonthsLabel] = useState("");
+  const [epRef, setEpRef] = useState("");
+  const [epNotes, setEpNotes] = useState("");
 
   const [clsType, setClsType] = useState("INTEREST_BASED");
   const [clsRate, setClsRate] = useState("");
@@ -84,6 +99,9 @@ export default function LoanDetailPage() {
     queryClient.invalidateQueries({ queryKey: ["loans"] });
     queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     queryClient.invalidateQueries({ queryKey: ["deadlines"] });
+    queryClient.invalidateQueries({ queryKey: ["payments"] });
+    queryClient.invalidateQueries({ queryKey: ["transactions"] });
+    queryClient.invalidateQueries({ queryKey: ["cashbook"] });
     if (data?.loan?.customer) {
       queryClient.invalidateQueries({ queryKey: ["customer-profile", data.loan.customer] });
     }
@@ -92,6 +110,10 @@ export default function LoanDetailPage() {
   const editMutation = useMutation({
     mutationFn: () =>
       loanService.updateTerms(id, {
+        ...(isSuperuser && editPrincipal !== "" ? { principal_amount: editPrincipal } : {}),
+        ...(isSuperuser && editStartDate !== "" ? { loan_start_date: editStartDate } : {}),
+        ...(isSuperuser && editStatus !== "" ? { status: editStatus } : {}),
+        ...(isSuperuser ? { agreement_notes: editNotes } : {}),
         ...(loan?.loan_type === "INTEREST_BASED" && editRate !== ""
           ? {
               interest_rate: editRate,
@@ -99,12 +121,59 @@ export default function LoanDetailPage() {
           : {}),
         ...(loan?.loan_type === "FINANCE" && editTotalRepay !== "" ? { total_repayment_amount: editTotalRepay } : {}),
         ...(editDueDate !== "" ? { due_date: editDueDate } : {}),
-        change_reason: editReason,
+        ...(editReason.trim() ? { change_reason: editReason.trim() } : {}),
       }),
     onSuccess: () => {
       invalidateAll();
       showToast("Loan terms updated cleanly.");
       setEditOpen(false);
+    },
+    onError: (err) => showToast(extractErrorMessage(err), "error"),
+  });
+
+  const deleteLoanMutation = useMutation({
+    mutationFn: () => loanService.deleteLoan(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["loans"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      queryClient.invalidateQueries({ queryKey: ["deadlines"] });
+      queryClient.invalidateQueries({ queryKey: ["payments"] });
+      queryClient.invalidateQueries({ queryKey: ["transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["cashbook"] });
+      queryClient.invalidateQueries({ queryKey: ["customers"] });
+      if (data?.loan?.customer) {
+        queryClient.invalidateQueries({ queryKey: ["customer-profile", data.loan.customer] });
+      }
+      showToast(`Loan ${data?.loan?.loan_code || ""} deleted.`);
+      navigate("/loans", { replace: true });
+    },
+    onError: (err) => showToast(extractErrorMessage(err), "error"),
+  });
+
+  const editPaymentMutation = useMutation({
+    mutationFn: () =>
+      paymentService.update(editPayment.id, {
+        payment_date: epDate,
+        total_amount: epAmount,
+        payment_mode: epMode,
+        ...(isInterestBased ? { payment_category: epCategory } : {}),
+        for_months_label: epMonthsLabel,
+        reference_number: epRef,
+        notes: epNotes,
+      }),
+    onSuccess: () => {
+      invalidateAll();
+      showToast("Payment updated.");
+      setEditPayment(null);
+    },
+    onError: (err) => showToast(extractErrorMessage(err), "error"),
+  });
+
+  const deletePaymentMutation = useMutation({
+    mutationFn: (paymentId) => paymentService.deletePayment(paymentId),
+    onSuccess: () => {
+      invalidateAll();
+      showToast("Payment deleted.");
     },
     onError: (err) => showToast(extractErrorMessage(err), "error"),
   });
@@ -264,15 +333,19 @@ export default function LoanDetailPage() {
         <Button variant="ghost" size="sm" onClick={() => navigate("/loans")}>
           <ArrowLeft className="h-4 w-4" /> Loans
         </Button>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => setWaOpen(true)}>
             <MessageCircle className="h-4 w-4 text-emerald-600" /> Remind
           </Button>
-          {isAdmin && !isClosedOrCancelled && (
+          {(isSuperuser || (isAdmin && !isClosedOrCancelled)) && (
             <Button
               variant="outline"
               size="sm"
               onClick={() => {
+                setEditPrincipal(loan.principal_amount ?? "");
+                setEditStartDate(loan.loan_start_date ?? "");
+                setEditStatus(loan.status ?? "ACTIVE");
+                setEditNotes(loan.agreement_notes ?? "");
                 setEditRate(loan.interest_rate ?? "");
                 setEditTotalRepay(loan.total_repayment_amount ?? "");
                 setEditDueDate(loan.due_date ?? "");
@@ -281,6 +354,20 @@ export default function LoanDetailPage() {
               }}
             >
               <Edit3 className="h-4 w-4" /> Edit Terms
+            </Button>
+          )}
+          {isSuperuser && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-red-200 text-red-600 hover:bg-red-50"
+              loading={deleteLoanMutation.isPending}
+              onClick={() => {
+                if (!window.confirm(`Permanently delete loan ${loan.loan_code} and all its payments & ledger history? This cannot be undone.`)) return;
+                deleteLoanMutation.mutate();
+              }}
+            >
+              <Trash2 className="h-4 w-4" /> Delete Loan
             </Button>
           )}
         </div>
@@ -537,6 +624,38 @@ export default function LoanDetailPage() {
                               Correct
                             </button>
                           )}
+                          {isSuperuser && (
+                            <>
+                              <button
+                                type="button"
+                                title="Edit Payment"
+                                onClick={() => {
+                                  setEditPayment(p);
+                                  setEpDate(p.payment_date || todayISO());
+                                  setEpAmount(p.total_amount || "");
+                                  setEpMode(p.payment_mode || "CASH");
+                                  setEpCategory(p.payment_category || "INTEREST");
+                                  setEpMonthsLabel(p.for_months_label || "");
+                                  setEpRef(p.reference_number || "");
+                                  setEpNotes(p.notes || "");
+                                }}
+                                className="inline-flex items-center rounded border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-100"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete Payment"
+                                onClick={() => {
+                                  if (!window.confirm(`Permanently delete payment ${p.payment_reference} (₹${p.total_amount})?`)) return;
+                                  deletePaymentMutation.mutate(p.id);
+                                }}
+                                className="inline-flex items-center rounded border border-red-200 bg-white p-1 text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -633,12 +752,36 @@ export default function LoanDetailPage() {
       <WhatsAppReminderSheet open={waOpen} onOpenChange={setWaOpen} customerId={loan.customer} loanId={loan.id} defaultTemplate={loan.status === "OVERDUE" ? "OVERDUE_ALERT" : "UPCOMING_DUE"} />
 
       {/* Edit Terms BottomSheet */}
-      <BottomSheet open={editOpen} onOpenChange={setEditOpen} title="Update Loan Terms" subtitle="Past interest records remain locked and unchanged">
+      <BottomSheet open={editOpen} onOpenChange={setEditOpen} title="Update Loan Terms" subtitle={isSuperuser ? "Full superuser edit mode" : "Past interest records remain locked and unchanged"}>
         <div className="space-y-4">
+          {isSuperuser && (
+            <>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="Principal Amount (₹)">
+                  <Input prefix="₹" type="number" step="0.01" inputMode="decimal" value={editPrincipal} onChange={(e) => setEditPrincipal(e.target.value)} />
+                </Field>
+                <Field label="Start Date">
+                  <Input type="date" value={editStartDate} onChange={(e) => setEditStartDate(e.target.value)} />
+                </Field>
+              </div>
+              <Field label="Loan Status">
+                <Select value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                  <option value="ACTIVE">Active</option>
+                  <option value="PARTIALLY_REPAID">Partially Repaid</option>
+                  <option value="DUE_SOON">Due Soon</option>
+                  <option value="MATURED">Matured</option>
+                  <option value="RENEWED">Renewed</option>
+                  <option value="OVERDUE">Overdue</option>
+                  <option value="CLOSED">{isFinance ? "Completed" : "Closed"}</option>
+                  <option value="CANCELLED">Cancelled</option>
+                </Select>
+              </Field>
+            </>
+          )}
           {isInterestBased && (
             <Field
               label="Custom Interest % (Per Month)"
-              hint={`Current Monthly Interest (on ${formatINR(fs.outstanding_principal)} pending): ${formatINR(((Number(fs.outstanding_principal || 0) * Number(editRate || 0)) / 100).toFixed(2))}`}
+              hint={`Current Monthly Interest (on ${formatINR(fs.outstanding_principal)} pending): ${formatINR((((Number(editPrincipal || fs.outstanding_principal || 0)) * Number(editRate || 0)) / 100).toFixed(2))}`}
             >
               <Input type="number" step="0.01" inputMode="decimal" value={editRate} onChange={(e) => setEditRate(e.target.value)} />
             </Field>
@@ -651,11 +794,67 @@ export default function LoanDetailPage() {
           <Field label="Due Date">
             <Input type="date" value={editDueDate} onChange={(e) => setEditDueDate(e.target.value)} />
           </Field>
-          <Field label="Reason for Change" required>
+          {isSuperuser && (
+            <Field label="Agreement Notes">
+              <Textarea value={editNotes} onChange={(e) => setEditNotes(e.target.value)} placeholder="Agreement notes..." />
+            </Field>
+          )}
+          <Field label={isSuperuser ? "Reason for Change (Optional)" : "Reason for Change"} required={!isSuperuser}>
             <Textarea value={editReason} onChange={(e) => setEditReason(e.target.value)} placeholder="Explain modification..." />
           </Field>
-          <Button className="w-full" disabled={!editReason.trim()} loading={editMutation.isPending} onClick={() => editMutation.mutate()}>
+          <Button className="w-full" disabled={!isSuperuser && !editReason.trim()} loading={editMutation.isPending} onClick={() => editMutation.mutate()}>
             Save Updated Terms
+          </Button>
+        </div>
+      </BottomSheet>
+
+      {/* Edit Payment BottomSheet (Superuser) */}
+      <BottomSheet
+        open={Boolean(editPayment)}
+        onOpenChange={(o) => !o && setEditPayment(null)}
+        title={`Edit Payment (${editPayment?.payment_reference || ""})`}
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Amount (₹)" required>
+              <Input prefix="₹" type="number" step="0.01" inputMode="decimal" value={epAmount} onChange={(e) => setEpAmount(e.target.value)} />
+            </Field>
+            <Field label="Payment Date" required>
+              <Input type="date" value={epDate} onChange={(e) => setEpDate(e.target.value)} />
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Payment Mode">
+              <Select value={epMode} onChange={(e) => setEpMode(e.target.value)}>
+                <option value="CASH">Cash</option>
+                <option value="UPI">UPI</option>
+                <option value="BANK_TRANSFER">Bank Transfer</option>
+                <option value="CHEQUE">Cheque</option>
+                <option value="OTHER">Other</option>
+              </Select>
+            </Field>
+            {isInterestBased && (
+              <Field label="Category">
+                <Select value={epCategory} onChange={(e) => setEpCategory(e.target.value)}>
+                  <option value="INTEREST">Interest Payment</option>
+                  <option value="PRINCIPAL">Principal Repayment</option>
+                </Select>
+              </Field>
+            )}
+          </div>
+          {isInterestBased && (
+            <Field label="For Month Label">
+              <Input value={epMonthsLabel} onChange={(e) => setEpMonthsLabel(e.target.value)} placeholder="e.g. Jan 2027" />
+            </Field>
+          )}
+          <Field label="Reference / UTR">
+            <Input value={epRef} onChange={(e) => setEpRef(e.target.value)} />
+          </Field>
+          <Field label="Notes">
+            <Textarea value={epNotes} onChange={(e) => setEpNotes(e.target.value)} />
+          </Field>
+          <Button className="w-full" disabled={!epAmount || !epDate} loading={editPaymentMutation.isPending} onClick={() => editPaymentMutation.mutate()}>
+            Save Payment Changes
           </Button>
         </div>
       </BottomSheet>

@@ -5,6 +5,7 @@ export const customerService = {
   getProfile: async (id) => (await api.get(`/customers/${id}/profile/`)).data,
   create: async (payload) => (await api.post("/customers/", payload)).data,
   update: async (id, payload) => (await api.patch(`/customers/${id}/`, payload)).data,
+  deleteCustomer: async (id) => (await api.delete(`/customers/${id}/`)).data,
   setPortalPassword: async (id, password) =>
     (await api.post(`/customers/${id}/set-portal-password/`, { password })).data,
   addContact: async (id, payload) => (await api.post(`/customers/${id}/add-contact/`, payload)).data,

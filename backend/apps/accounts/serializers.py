@@ -23,6 +23,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "high_exposure_threshold",
             "max_active_loans_warning",
             "role",
+            "is_superuser",
+            "is_staff",
             "is_active",
             "must_change_password",
             "customer_id",
@@ -30,7 +32,16 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "last_login",
             "created_at",
         ]
-        read_only_fields = ["id", "username", "role", "is_active", "last_login", "created_at"]
+        read_only_fields = [
+            "id",
+            "username",
+            "role",
+            "is_superuser",
+            "is_staff",
+            "is_active",
+            "last_login",
+            "created_at",
+        ]
 
     def get_customer_id(self, obj):
         profile = getattr(obj, "customer_profile", None)
@@ -47,6 +58,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         token = super().get_token(user)
         token["username"] = user.username
         token["role"] = user.role
+        token["is_superuser"] = user.is_superuser
         return token
 
     def validate(self, attrs):
@@ -93,14 +105,25 @@ class StaffUserSerializer(serializers.ModelSerializer):
             "full_name",
             "phone_number",
             "role",
+            "is_superuser",
+            "is_staff",
             "is_active",
             "password",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]
 
+    def _caller_is_superuser(self) -> bool:
+        request = self.context.get("request")
+        return bool(request and request.user and request.user.is_superuser)
+
     def validate_role(self, value):
-        if value not in (User.Role.ADMIN, User.Role.STAFF):
+        allowed = (
+            (User.Role.ADMIN, User.Role.STAFF, User.Role.CUSTOMER)
+            if self._caller_is_superuser()
+            else (User.Role.ADMIN, User.Role.STAFF)
+        )
+        if value not in allowed:
             raise serializers.ValidationError("User management supports ADMIN or STAFF roles; create CUSTOMER logins via Customers.")
         return value
 
@@ -108,25 +131,58 @@ class StaffUserSerializer(serializers.ModelSerializer):
         password = validated_data.pop("password", None)
         if not password:
             raise serializers.ValidationError({"password": "Password is required when creating a user."})
+        caller_is_super = self._caller_is_superuser()
+        explicit_superuser = validated_data.pop("is_superuser", None) if caller_is_super else None
+        explicit_staff = validated_data.pop("is_staff", None) if caller_is_super else None
+        if not caller_is_super:
+            validated_data.pop("is_superuser", None)
+            validated_data.pop("is_staff", None)
+
         user = User(**validated_data)
         user.set_password(password)
-        if user.role == User.Role.ADMIN:
+        if explicit_superuser is not None:
+            user.is_superuser = bool(explicit_superuser)
+            user.is_staff = bool(explicit_staff) if explicit_staff is not None else bool(explicit_superuser or user.role == User.Role.ADMIN)
+        elif user.role == User.Role.ADMIN:
             user.is_staff = True
             user.is_superuser = True
+        elif explicit_staff is not None:
+            user.is_staff = bool(explicit_staff)
         user.save()
         return user
 
     def update(self, instance, validated_data):
         password = validated_data.pop("password", None)
+        caller_is_super = self._caller_is_superuser()
+        explicit_superuser = validated_data.pop("is_superuser", None) if caller_is_super else None
+        explicit_staff = validated_data.pop("is_staff", None) if caller_is_super else None
+        if not caller_is_super:
+            validated_data.pop("is_superuser", None)
+            validated_data.pop("is_staff", None)
+
+        role_changed = "role" in validated_data and validated_data["role"] != instance.role
         for attr, val in validated_data.items():
             setattr(instance, attr, val)
-        if instance.role == User.Role.ADMIN:
-            instance.is_staff = True
-            instance.is_superuser = True
-        elif instance.role == User.Role.STAFF:
-            instance.is_staff = False
-            instance.is_superuser = False
+
+        if explicit_superuser is not None:
+            instance.is_superuser = bool(explicit_superuser)
+            instance.is_staff = (
+                bool(explicit_staff)
+                if explicit_staff is not None
+                else bool(instance.is_superuser or instance.role == User.Role.ADMIN)
+            )
+        elif role_changed:
+            if instance.role == User.Role.ADMIN:
+                instance.is_staff = True
+                instance.is_superuser = True
+            elif instance.role in (User.Role.STAFF, User.Role.CUSTOMER):
+                instance.is_staff = bool(explicit_staff) if explicit_staff is not None else False
+                instance.is_superuser = False
+        elif explicit_staff is not None:
+            instance.is_staff = bool(explicit_staff)
+
         if password:
             instance.set_password(password)
+            instance.must_change_password = False
         instance.save()
         return instance

@@ -287,3 +287,146 @@ class AuthImportsReportsTests(TestCase):
             res_fallback = ensure_initial_superuser()
         self.assertEqual(res_fallback.status, "created")
         self.assertTrue(User.objects.filter(username="fallback_admin", is_superuser=True).exists())
+
+    def test_superuser_complete_access_users_loans_payments_cashbook_and_customers(self):
+        from apps.cashbook.models import CashbookEntry
+        from apps.customers.models import Customer
+        from apps.payments.models import Payment
+        from apps.transactions.models import FinancialTransaction
+
+        super_user = User.objects.create_superuser(username="rootowner", password="123", role="ADMIN")
+        staff_user = User.objects.create_user(username="staff1", password="123", role="STAFF")
+
+        self.client.force_authenticate(user=super_user)
+        me_res = self.client.get("/api/auth/me/")
+        self.assertEqual(me_res.status_code, 200)
+        self.assertTrue(me_res.json()["is_superuser"])
+
+        # 1. Superuser can create Admins/Staff/Users, modify & delete them
+        new_admin = self.client.post(
+            "/api/auth/staff/",
+            {"username": "admin_sub", "full_name": "Sub Admin", "role": "ADMIN", "password": "456", "is_superuser": False},
+            format="json",
+        )
+        self.assertEqual(new_admin.status_code, 201)
+        sub_admin_id = new_admin.json()["id"]
+        self.assertFalse(new_admin.json()["is_superuser"])
+
+        patch_admin = self.client.patch(
+            f"/api/auth/staff/{sub_admin_id}/",
+            {"full_name": "Updated Admin", "is_active": False},
+            format="json",
+        )
+        self.assertEqual(patch_admin.status_code, 200)
+        self.assertFalse(patch_admin.json()["is_active"])
+
+        all_users_res = self.client.get("/api/auth/staff/?all_users=true")
+        self.assertEqual(all_users_res.status_code, 200)
+
+        # Create customer with portal login and a loan + payment + reversal
+        cust = Customer.objects.create(full_name="Super Test Cust", primary_mobile="9876500001")
+        loan_res = self.client.post(
+            "/api/loans/",
+            {
+                "customer": str(cust.id),
+                "loan_type": "INTEREST_BASED",
+                "principal_amount": "10000.00",
+                "interest_rate": "5.00",
+                "monthly_interest_amount": "500.00",
+                "loan_start_date": "2026-01-01",
+                "duration_months": 6,
+            },
+            format="json",
+        )
+        self.assertEqual(loan_res.status_code, 201)
+        loan_id = loan_res.json()["id"]
+
+        pay_res = self.client.post(
+            "/api/payments/",
+            {
+                "customer": str(cust.id),
+                "loan": loan_id,
+                "payment_date": "2026-02-01",
+                "total_amount": "500.00",
+                "payment_category": "INTEREST",
+                "payment_mode": "CASH",
+            },
+            format="json",
+        )
+        self.assertEqual(pay_res.status_code, 201)
+        payment_id = pay_res.json()["id"]
+
+        # 2. Non-superuser cannot delete loan or modify core principal/closed loan
+        non_super_admin = User.objects.get(id=sub_admin_id)
+        non_super_admin.is_active = True
+        non_super_admin.save()
+        self.client.force_authenticate(user=non_super_admin)
+        self.assertEqual(self.client.delete(f"/api/loans/{loan_id}/").status_code, 403)
+        self.assertEqual(
+            self.client.patch(f"/api/loans/{loan_id}/", {"principal_amount": "20000.00", "change_reason": "test"}, format="json").status_code,
+            403,
+        )
+        self.assertEqual(self.client.delete(f"/api/payments/{payment_id}/").status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/customers/{cust.id}/").status_code, 405)
+
+        # Staff also stays read-only
+        self.client.force_authenticate(user=staff_user)
+        self.assertEqual(self.client.delete(f"/api/loans/{loan_id}/").status_code, 403)
+
+        # 3. Superuser can modify closed loans, edit principal, edit/delete payments, cashbook, delete loans & customers
+        self.client.force_authenticate(user=super_user)
+        close_res = self.client.post(f"/api/loans/{loan_id}/close/", {"force_waive_remaining": True}, format="json")
+        self.assertEqual(close_res.status_code, 200)
+
+        edit_closed_loan = self.client.patch(
+            f"/api/loans/{loan_id}/",
+            {"principal_amount": "12000.00", "status": "ACTIVE"},
+            format="json",
+        )
+        self.assertEqual(edit_closed_loan.status_code, 200)
+        self.assertEqual(edit_closed_loan.json()["principal_amount"], "12000.00")
+        self.assertEqual(
+            CashbookEntry.objects.filter(loan_id=loan_id, entry_type="LOAN_DISBURSEMENT").first().amount,
+            Decimal("12000.00"),
+        )
+
+        # Edit & delete payment directly
+        edit_pay = self.client.patch(
+            f"/api/payments/{payment_id}/",
+            {"total_amount": "600.00"},
+            format="json",
+        )
+        self.assertEqual(edit_pay.status_code, 200)
+        self.assertEqual(edit_pay.json()["total_amount"], "600.00")
+
+        # Reverse payment then delete loan to verify protected self-FK cleanup works
+        rev_res = self.client.post(
+            f"/api/payments/{payment_id}/correct/",
+            {"reason": "Reverse test", "create_corrected_payment": True, "total_amount": "550.00", "payment_category": "INTEREST"},
+            format="json",
+        )
+        self.assertEqual(rev_res.status_code, 200)
+
+        del_loan = self.client.delete(f"/api/loans/{loan_id}/")
+        self.assertEqual(del_loan.status_code, 200)
+        self.assertFalse(Loan.objects.filter(id=loan_id).exists())
+        self.assertFalse(Payment.objects.filter(loan_id=loan_id).exists())
+        self.assertFalse(FinancialTransaction.objects.filter(loan_id=loan_id).exists())
+
+        # Manual cashbook edit & delete
+        cb = self.client.post(
+            "/api/cashbook/",
+            {"entry_date": "2026-02-05", "entry_type": "OPENING_BALANCE", "amount": "5000.00", "payment_mode": "CASH", "description": "Drawer"},
+            format="json",
+        )
+        self.assertEqual(cb.status_code, 201)
+        cb_id = cb.json()["id"]
+        self.assertEqual(self.client.patch(f"/api/cashbook/{cb_id}/", {"amount": "7500.00"}, format="json").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/cashbook/{cb_id}/").status_code, 200)
+        self.assertFalse(CashbookEntry.objects.filter(id=cb_id).exists())
+
+        # Delete user and customer cleanly
+        self.assertEqual(self.client.delete(f"/api/auth/staff/{sub_admin_id}/").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/auth/staff/{super_user.id}/").status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/customers/{cust.id}/").status_code, 200)
+        self.assertFalse(Customer.objects.filter(id=cust.id).exists())

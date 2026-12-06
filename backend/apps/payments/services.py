@@ -1,3 +1,4 @@
+import datetime
 from decimal import Decimal
 from django.conf import settings
 from django.db import transaction
@@ -693,3 +694,204 @@ def reverse_or_correct_payment(
             "reversed_payment": locked_payment,
             "replacement_payment": replacement_payment,
         }
+
+
+def update_payment(*, payment: Payment, data: dict, user=None, request=None) -> Payment:
+    """Allow superuser to directly edit an existing payment while keeping allocations, ledger, cashbook & schedule consistent."""
+    from apps.loans.services import refresh_loan_status
+
+    with transaction.atomic():
+        locked = Payment.objects.select_for_update().select_related("loan", "customer").get(pk=payment.pk)
+        loan = Loan.objects.select_for_update().get(pk=locked.loan_id)
+        before_category = "PRINCIPAL" if (locked.principal_component > ZERO and locked.interest_component == ZERO) else "INTEREST"
+        before_state = {
+            "payment_date": locked.payment_date.isoformat(),
+            "total_amount": str(locked.total_amount),
+            "principal_component": str(locked.principal_component),
+            "interest_component": str(locked.interest_component),
+            "payment_category": before_category,
+            "payment_mode": locked.payment_mode,
+        }
+
+        if "payment_date" in data and data["payment_date"]:
+            raw_dt = data["payment_date"]
+            locked.payment_date = raw_dt if isinstance(raw_dt, datetime.date) else datetime.date.fromisoformat(str(raw_dt))
+        if "payment_mode" in data and data["payment_mode"]:
+            locked.payment_mode = data["payment_mode"]
+        if "reference_number" in data:
+            locked.reference_number = data["reference_number"] or ""
+        if "for_months_label" in data:
+            locked.for_months_label = data["for_months_label"] or ""
+        if "notes" in data:
+            locked.notes = data["notes"] or ""
+
+        target_category = str(data.get("payment_category") or before_category).upper()
+        has_comp_override = any(
+            k in data for k in ("principal_component", "interest_component", "other_charges_component")
+        )
+        if ("total_amount" in data and data["total_amount"] is not None) or ("payment_category" in data):
+            new_total = (
+                round_money(Decimal(str(data["total_amount"])), loan.rounding_mode)
+                if data.get("total_amount") is not None
+                else locked.total_amount
+            )
+            if new_total <= ZERO:
+                raise ValidationError({"total_amount": "Payment amount must be greater than zero."})
+            locked.total_amount = new_total
+            if not has_comp_override:
+                if loan.loan_type == Loan.LoanType.FINANCE:
+                    locked.principal_component = min(new_total, loan.principal_amount)
+                    locked.interest_component = max(ZERO, new_total - locked.principal_component)
+                    locked.other_charges_component = ZERO
+                elif target_category == "PRINCIPAL":
+                    locked.principal_component = new_total
+                    locked.interest_component = ZERO
+                    locked.other_charges_component = ZERO
+                else:
+                    locked.interest_component = new_total
+                    locked.principal_component = ZERO
+                    locked.other_charges_component = ZERO
+
+        if has_comp_override:
+            if "principal_component" in data:
+                locked.principal_component = round_money(Decimal(str(data["principal_component"] or 0)), loan.rounding_mode)
+            if "interest_component" in data:
+                locked.interest_component = round_money(Decimal(str(data["interest_component"] or 0)), loan.rounding_mode)
+            if "other_charges_component" in data:
+                locked.other_charges_component = round_money(Decimal(str(data["other_charges_component"] or 0)), loan.rounding_mode)
+            if "total_amount" not in data:
+                locked.total_amount = round_money(
+                    locked.principal_component + locked.interest_component + locked.other_charges_component,
+                    loan.rounding_mode,
+                )
+
+        locked.full_clean()
+        locked.save()
+
+        # Rebuild PaymentAllocation rows to match updated components
+        PaymentAllocation.objects.filter(payment=locked).delete()
+        if locked.principal_component > ZERO:
+            PaymentAllocation.objects.create(
+                payment=locked,
+                loan=loan,
+                allocation_type=PaymentAllocation.AllocationType.PRINCIPAL,
+                amount=locked.principal_component,
+            )
+        if locked.interest_component > ZERO:
+            PaymentAllocation.objects.create(
+                payment=locked,
+                loan=loan,
+                allocation_type=PaymentAllocation.AllocationType.INTEREST,
+                amount=locked.interest_component,
+            )
+        if locked.other_charges_component > ZERO:
+            PaymentAllocation.objects.create(
+                payment=locked,
+                loan=loan,
+                allocation_type=PaymentAllocation.AllocationType.OTHER_CHARGES,
+                amount=locked.other_charges_component,
+            )
+
+        # Keep existing single-type FinancialTransaction / CashbookEntry aligned if present
+        txns = list(FinancialTransaction.objects.filter(payment=locked))
+        if len(txns) == 1:
+            t = txns[0]
+            t.transaction_date = locked.payment_date
+            t.credit_amount = locked.total_amount
+            t.principal_delta = -locked.principal_component
+            t.interest_delta = -locked.interest_component
+            t.payment_mode = locked.payment_mode
+            t.reference_number = locked.reference_number
+            t.save()
+
+        cbs = list(CashbookEntry.objects.filter(payment=locked))
+        if len(cbs) == 1:
+            cb = cbs[0]
+            cb.entry_date = locked.payment_date
+            cb.amount = locked.total_amount
+            cb.payment_mode = locked.payment_mode
+            cb.reference_number = locked.reference_number
+            cb.save()
+
+        _reallocate_schedule_items_for_loan(loan)
+        refresh_loan_status(loan)
+        recalculate_customer_trust_score(
+            locked.customer,
+            reason=f"Payment {locked.payment_reference} modified by superuser.",
+            changed_by=user,
+        )
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.UPDATE,
+            entity_type="Payment",
+            entity_id=str(locked.id),
+            description=f"Superuser edited payment {locked.payment_reference} (₹{locked.total_amount}).",
+            before_state=before_state,
+            after_state={
+                "payment_date": locked.payment_date.isoformat(),
+                "total_amount": str(locked.total_amount),
+                "principal_component": str(locked.principal_component),
+                "interest_component": str(locked.interest_component),
+                "payment_mode": locked.payment_mode,
+            },
+            request=request,
+        )
+        return locked
+
+
+def delete_payment(*, payment: Payment, user=None, request=None) -> dict:
+    """Permanently delete a payment and its ledger/cashbook/receipt entries. Superuser only."""
+    from django.db.models import Q
+    from apps.imports.models import ImportRow
+    from apps.loans.services import refresh_loan_status
+
+    with transaction.atomic():
+        locked = Payment.objects.select_for_update().select_related("loan", "customer").get(pk=payment.pk)
+        loan = Loan.objects.select_for_update().get(pk=locked.loan_id)
+        customer = locked.customer
+        pay_id = str(locked.id)
+        pay_ref = locked.payment_reference
+        amount = str(locked.total_amount)
+
+        txn_ids = list(FinancialTransaction.objects.filter(payment=locked).values_list("id", flat=True))
+        cb_ids = list(
+            CashbookEntry.objects.filter(Q(payment=locked) | Q(financial_transaction_id__in=txn_ids)).values_list("id", flat=True)
+        )
+        ImportRow.objects.filter(Q(created_payment=locked) | Q(created_transaction_id__in=txn_ids)).update(
+            created_payment=None,
+            created_transaction=None,
+        )
+
+        if cb_ids:
+            CashbookEntry.objects.filter(reversed_by_entry_id__in=cb_ids).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(id__in=cb_ids).update(reversed_by_entry=None)
+            CashbookEntry.objects.filter(id__in=cb_ids).delete()
+
+        if txn_ids:
+            FinancialTransaction.objects.filter(reverses_transaction_id__in=txn_ids).update(reverses_transaction=None)
+            FinancialTransaction.objects.filter(id__in=txn_ids).update(reverses_transaction=None)
+            FinancialTransaction.objects.filter(id__in=txn_ids).delete()
+
+        Receipt.objects.filter(payment=locked).delete()
+        PaymentAllocation.objects.filter(payment=locked).delete()
+        Payment.objects.filter(parent_payment=locked).update(parent_payment=None)
+        Payment.objects.filter(pk=locked.pk).update(parent_payment=None)
+        Payment.objects.filter(pk=locked.pk).delete()
+
+        _reallocate_schedule_items_for_loan(loan)
+        refresh_loan_status(loan)
+        recalculate_customer_trust_score(
+            customer,
+            reason=f"Payment {pay_ref} deleted by superuser.",
+            changed_by=user,
+        )
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.DELETE,
+            entity_type="Payment",
+            entity_id=pay_id,
+            description=f"Superuser deleted payment {pay_ref} (₹{amount}) on loan {loan.loan_code}.",
+            before_state={"payment_reference": pay_ref, "amount": amount, "loan_code": loan.loan_code},
+            request=request,
+        )
+        return {"payment_id": pay_id, "payment_reference": pay_ref, "loan_id": str(loan.id)}

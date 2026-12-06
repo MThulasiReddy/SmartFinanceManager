@@ -8,6 +8,7 @@ class AuditLog(models.Model):
     class Action(models.TextChoices):
         CREATE = "CREATE", "Create"
         UPDATE = "UPDATE", "Update"
+        DELETE = "DELETE", "Delete"
         REVERSE = "REVERSE", "Reverse"
         ADJUST = "ADJUST", "Adjust"
         IMPORT = "IMPORT", "Import"

@@ -122,7 +122,7 @@ AUTH_USER_MODEL = "accounts.User"
 # Simple customized passwords permitted for admin, staff, and customer accounts
 AUTH_PASSWORD_VALIDATORS = []
 
-LANGUAGE_CODE = "en-us"
+LANGUAGE_CODE = "en-in"
 TIME_ZONE = "Asia/Kolkata"
 USE_I18N = True
 USE_TZ = True

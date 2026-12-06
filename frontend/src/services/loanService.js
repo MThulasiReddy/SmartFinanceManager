@@ -5,6 +5,7 @@ export const loanService = {
   getDetails: async (id) => (await api.get(`/loans/${id}/details/`)).data,
   create: async (payload) => (await api.post("/loans/", payload)).data,
   updateTerms: async (id, payload) => (await api.patch(`/loans/${id}/`, payload)).data,
+  deleteLoan: async (id) => (await api.delete(`/loans/${id}/`)).data,
   classifyLoan: async (id, payload) => (await api.post(`/loans/${id}/classify/`, payload)).data,
   closeLoan: async (id, payload = {}) => (await api.post(`/loans/${id}/close/`, payload)).data,
   cancelLoan: async (id, payload = {}) => (await api.post(`/loans/${id}/cancel/`, payload)).data,

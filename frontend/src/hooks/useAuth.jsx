@@ -67,9 +67,10 @@ export function AuthProvider({ children }) {
       value={{
         user,
         loading,
-        isAdmin: user?.role === "ADMIN",
-        isStaff: user?.role === "STAFF",
-        isCustomer: user?.role === "CUSTOMER",
+        isAdmin: Boolean(user?.is_superuser || user?.role === "ADMIN"),
+        isSuperuser: Boolean(user?.is_superuser),
+        isStaff: Boolean(!user?.is_superuser && user?.role === "STAFF"),
+        isCustomer: Boolean(!user?.is_superuser && user?.role === "CUSTOMER"),
         login,
         logout,
         refreshProfile,

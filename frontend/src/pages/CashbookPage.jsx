@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 
 import { Badge, Card, CardContent } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -14,7 +14,7 @@ import { formatDate, formatINR, todayISO } from "@/lib/format";
 import { financeModulesService } from "@/services/financeModulesService";
 
 export default function CashbookPage() {
-  const { isAdmin } = useAuth();
+  const { isAdmin, isSuperuser } = useAuth();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
@@ -23,6 +23,7 @@ export default function CashbookPage() {
   const [dateTo, setDateTo] = useState(todayISO());
   const [paymentMode, setPaymentMode] = useState("ALL");
   const [addOpen, setAddOpen] = useState(false);
+  const [editingEntry, setEditingEntry] = useState(null);
 
   const [entryType, setEntryType] = useState("OPENING_BALANCE");
   const [entryDate, setEntryDate] = useState(todayISO());
@@ -42,20 +43,38 @@ export default function CashbookPage() {
 
   const addMutation = useMutation({
     mutationFn: () =>
-      financeModulesService.addCashbookEntry({
-        entry_type: entryType,
-        entry_date: entryDate,
-        amount,
-        payment_mode: mode,
-        description,
-      }),
+      editingEntry
+        ? financeModulesService.updateCashbookEntry(editingEntry.id, {
+            entry_date: entryDate,
+            amount,
+            payment_mode: mode,
+            description,
+          })
+        : financeModulesService.addCashbookEntry({
+            entry_type: entryType,
+            entry_date: entryDate,
+            amount,
+            payment_mode: mode,
+            description,
+          }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["cashbook"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      showToast("Cashbook entry added.");
+      showToast(editingEntry ? "Cashbook entry updated." : "Cashbook entry added.");
       setAddOpen(false);
+      setEditingEntry(null);
       setAmount("");
       setDescription("");
+    },
+    onError: (err) => showToast(extractErrorMessage(err), "error"),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id) => financeModulesService.deleteCashbookEntry(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["cashbook"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      showToast("Cashbook entry deleted.");
     },
     onError: (err) => showToast(extractErrorMessage(err), "error"),
   });
@@ -71,7 +90,17 @@ export default function CashbookPage() {
           <p className="text-xs text-slate-500">Separates principal recovery from interest income</p>
         </div>
         {isAdmin && (
-          <Button onClick={() => setAddOpen(true)}>
+          <Button
+            onClick={() => {
+              setEditingEntry(null);
+              setEntryType("OPENING_BALANCE");
+              setEntryDate(todayISO());
+              setAmount("");
+              setMode("CASH");
+              setDescription("");
+              setAddOpen(true);
+            }}
+          >
             <Plus className="h-4 w-4" /> Entry
           </Button>
         )}
@@ -154,11 +183,44 @@ export default function CashbookPage() {
                       {formatDate(e.entry_date)} • {e.entry_type_display} • {e.payment_mode_display}
                     </p>
                   </div>
-                  <div className="text-right shrink-0">
-                    <p className={`text-sm font-extrabold ${e.flow_direction === "OUTFLOW" ? "text-red-600" : "text-emerald-600"}`}>
-                      {e.flow_direction === "OUTFLOW" ? "-" : "+"}{formatINR(e.amount)}
-                    </p>
-                    {e.is_reversed && <Badge className="border-slate-200 bg-slate-100 text-slate-500">Reversed</Badge>}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-right">
+                      <p className={`text-sm font-extrabold ${e.flow_direction === "OUTFLOW" ? "text-red-600" : "text-emerald-600"}`}>
+                        {e.flow_direction === "OUTFLOW" ? "-" : "+"}{formatINR(e.amount)}
+                      </p>
+                      {e.is_reversed && <Badge className="border-slate-200 bg-slate-100 text-slate-500">Reversed</Badge>}
+                    </div>
+                    {isSuperuser && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          title="Edit Entry"
+                          onClick={() => {
+                            setEditingEntry(e);
+                            setEntryType(e.entry_type);
+                            setEntryDate(e.entry_date);
+                            setAmount(e.amount);
+                            setMode(e.payment_mode || "CASH");
+                            setDescription(e.description || "");
+                            setAddOpen(true);
+                          }}
+                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-100"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete Entry"
+                          onClick={() => {
+                            if (!window.confirm("Delete this cashbook entry permanently?")) return;
+                            deleteMutation.mutate(e.id);
+                          }}
+                          className="rounded-lg border border-red-200 bg-white p-1.5 text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </CardContent>
               </Card>
@@ -167,15 +229,24 @@ export default function CashbookPage() {
         </>
       )}
 
-      <BottomSheet open={addOpen} onOpenChange={setAddOpen} title="Add Cashbook Entry">
+      <BottomSheet
+        open={addOpen}
+        onOpenChange={(o) => {
+          setAddOpen(o);
+          if (!o) setEditingEntry(null);
+        }}
+        title={editingEntry ? "Edit Cashbook Entry" : "Add Cashbook Entry"}
+      >
         <div className="space-y-4">
-          <Field label="Entry Type">
-            <Select value={entryType} onChange={(e) => setEntryType(e.target.value)}>
-              <option value="OPENING_BALANCE">Opening Cash Balance</option>
-              <option value="OTHER_INFLOW">Other Cash Inflow (Capital Added)</option>
-              <option value="OTHER_OUTFLOW">Other Cash Outflow (Expense / Drawing)</option>
-            </Select>
-          </Field>
+          {!editingEntry && (
+            <Field label="Entry Type">
+              <Select value={entryType} onChange={(e) => setEntryType(e.target.value)}>
+                <option value="OPENING_BALANCE">Opening Cash Balance</option>
+                <option value="OTHER_INFLOW">Other Cash Inflow (Capital Added)</option>
+                <option value="OTHER_OUTFLOW">Other Cash Outflow (Expense / Drawing)</option>
+              </Select>
+            </Field>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Field label="Amount (₹)" required>
               <Input prefix="₹" type="number" step="0.01" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
