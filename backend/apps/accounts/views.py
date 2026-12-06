@@ -1,0 +1,125 @@
+from django.contrib.auth import get_user_model
+from rest_framework import generics, permissions, status, viewsets
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
+from apps.audit_logs.models import AuditLog
+from apps.audit_logs.services import log_audit_event
+from apps.core.permissions import IsAdminRole
+from .serializers import (
+    ChangePasswordSerializer,
+    CustomTokenObtainPairSerializer,
+    StaffUserSerializer,
+    UserProfileSerializer,
+)
+
+User = get_user_model()
+
+
+class CustomLoginView(TokenObtainPairView):
+    serializer_class = CustomTokenObtainPairSerializer
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.user
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.LOGIN,
+            entity_type="User",
+            entity_id=str(user.id),
+            description=f"User '{user.username}' ({user.role}) signed in.",
+            request=request,
+        )
+        return Response(serializer.validated_data, status=status.HTTP_200_OK)
+
+
+class CustomRefreshView(TokenRefreshView):
+    pass
+
+
+class LogoutView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        refresh_token = request.data.get("refresh")
+        if refresh_token:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except TokenError:
+                pass
+        log_audit_event(
+            actor=request.user,
+            action=AuditLog.Action.LOGOUT,
+            entity_type="User",
+            entity_id=str(request.user.id),
+            description=f"User '{request.user.username}' logged out.",
+            request=request,
+        )
+        return Response({"detail": "Logged out successfully."}, status=status.HTTP_200_OK)
+
+
+class ProfileView(generics.RetrieveUpdateAPIView):
+    permission_classes = [permissions.IsAuthenticated]
+    serializer_class = UserProfileSerializer
+
+    def get_object(self):
+        return self.request.user
+
+    def update(self, request, *args, **kwargs):
+        # Customers may view their profile via /me/ but cannot alter business exposure settings
+        if getattr(request.user, "role", None) == User.Role.CUSTOMER:
+            return Response(
+                {"detail": "Customers cannot edit business settings."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        before = UserProfileSerializer(self.request.user).data
+        user = serializer.save()
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.UPDATE,
+            entity_type="User",
+            entity_id=str(user.id),
+            description=f"Profile updated for '{user.username}'.",
+            before_state=before,
+            after_state=UserProfileSerializer(user).data,
+            request=self.request,
+        )
+
+
+class ChangePasswordView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = ChangePasswordSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        user = request.user
+        user.set_password(serializer.validated_data["new_password"])
+        user.must_change_password = False
+        user.save(update_fields=["password", "must_change_password", "updated_at"])
+
+        log_audit_event(
+            actor=user,
+            action=AuditLog.Action.PASSWORD_CHANGE,
+            entity_type="User",
+            entity_id=str(user.id),
+            description=f"Password changed for '{user.username}'.",
+            request=request,
+        )
+        return Response({"detail": "Password updated successfully."}, status=status.HTTP_200_OK)
+
+
+class StaffManagementViewSet(viewsets.ModelViewSet):
+    """Manage internal Admin and Staff accounts (multiple admins supported)."""
+
+    queryset = User.objects.filter(role__in=[User.Role.ADMIN, User.Role.STAFF])
+    serializer_class = StaffUserSerializer
+    permission_classes = [IsAdminRole]
+    search_fields = ["username", "full_name", "email", "phone_number"]
