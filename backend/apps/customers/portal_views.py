@@ -18,7 +18,7 @@ from apps.trust_score.services import recalculate_customer_trust_score
 from apps.trust_score.views import CustomerTrustScoreSerializer
 from .ledger_utils import build_customer_ledger_rows, render_customer_ledger_response
 from .serializers import CustomerSerializer
-from .services import compute_customer_portfolio_metrics
+from .services import compute_customer_portfolio_metrics, resolve_customer_for_user
 
 
 class CustomerPortalDashboardView(APIView):
@@ -30,8 +30,41 @@ class CustomerPortalDashboardView(APIView):
     permission_classes = [IsCustomerUser]
 
     def get(self, request):
-        customer = request.user.customer_profile
+        customer = resolve_customer_for_user(request.user)
         today = timezone.localdate()
+
+        if customer is None:
+            user = request.user
+            return Response(
+                {
+                    "has_linked_customer": False,
+                    "customer": {
+                        "id": str(user.id),
+                        "customer_code": "USER",
+                        "full_name": user.full_name or user.username,
+                        "primary_mobile": user.phone_number or "",
+                        "joining_date": user.created_at.date().isoformat() if getattr(user, "created_at", None) else today.isoformat(),
+                        "status": "ACTIVE" if user.is_active else "INACTIVE",
+                    },
+                    "summary": {
+                        "active_loans_count": 0,
+                        "closed_loans_count": 0,
+                        "total_original_principal": "0.00",
+                        "total_principal_repaid": "0.00",
+                        "total_interest_collected": "0.00",
+                        "outstanding_principal": "0.00",
+                        "outstanding_interest": "0.00",
+                        "total_amount_due": "0.00",
+                        "nearest_deadline": None,
+                    },
+                    "active_loans": [],
+                    "closed_loans": [],
+                    "dues": [],
+                    "repayment_history": [],
+                    "ledger": [],
+                    "trust_score": {"score": 75, "category": "GOOD"},
+                }
+            )
 
         loans = list(customer.loans.all().order_by("-loan_start_date"))
         for ln in loans:
@@ -106,6 +139,7 @@ class CustomerPortalDashboardView(APIView):
 
         return Response(
             {
+                "has_linked_customer": True,
                 "customer": CustomerSerializer(customer).data,
                 "summary": {
                     "active_loans_count": metrics["active_loans_count"],
@@ -134,7 +168,9 @@ class CustomerPortalReceiptPdfView(APIView):
     permission_classes = [IsCustomerUser]
 
     def get(self, request, payment_id):
-        customer = request.user.customer_profile
+        customer = resolve_customer_for_user(request.user)
+        if customer is None:
+            return Response({"detail": "Customer profile is not linked yet."}, status=status.HTTP_404_NOT_FOUND)
         payment = get_object_or_404(Payment, pk=payment_id, customer=customer)
         receipt = payment.receipts.order_by("-version").first()
         if not receipt:
@@ -151,7 +187,9 @@ class CustomerPortalLedgerExportView(APIView):
     permission_classes = [IsCustomerUser]
 
     def get(self, request):
-        customer = request.user.customer_profile
+        customer = resolve_customer_for_user(request.user)
+        if customer is None:
+            return Response({"detail": "Customer profile is not linked yet."}, status=status.HTTP_404_NOT_FOUND)
         export_format = (request.query_params.get("export_format") or "pdf").lower()
         rows = build_customer_ledger_rows(
             customer,

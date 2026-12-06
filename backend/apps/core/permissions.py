@@ -57,7 +57,7 @@ class IsAdminOrStaffReadOnly(BasePermission):
 
 
 class IsCustomerUser(BasePermission):
-    """Allows access strictly to authenticated CUSTOMER users linked to a Customer profile."""
+    """Allows access strictly to active authenticated CUSTOMER users."""
 
     message = "Customer portal access required."
 
@@ -66,6 +66,6 @@ class IsCustomerUser(BasePermission):
         return bool(
             user
             and user.is_authenticated
+            and user.is_active
             and getattr(user, "role", None) == "CUSTOMER"
-            and hasattr(user, "customer_profile")
         )

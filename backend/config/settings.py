@@ -119,6 +119,11 @@ else:
 
 AUTH_USER_MODEL = "accounts.User"
 
+AUTHENTICATION_BACKENDS = [
+    "apps.accounts.backends.MobileOrUsernameBackend",
+    "django.contrib.auth.backends.ModelBackend",
+]
+
 # Simple customized passwords permitted for admin, staff, and customer accounts
 AUTH_PASSWORD_VALIDATORS = []
 
@@ -207,3 +212,20 @@ if not DEBUG:
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+        },
+    },
+    "loggers": {
+        "smm.auth": {
+            "handlers": ["console"],
+            "level": os.getenv("AUTH_LOG_LEVEL", "INFO"),
+            "propagate": False,
+        },
+    },
+}

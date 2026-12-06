@@ -62,3 +62,37 @@ def compute_customer_portfolio_metrics(customer) -> dict:
         "trust_score": trust_score_obj.score if trust_score_obj else 75,
         "trust_category": trust_score_obj.category if trust_score_obj else "GOOD",
     }
+
+
+def resolve_customer_for_user(user):
+    """
+    Resolve the Customer profile linked to a User without modifying database rows.
+    1. Direct OneToOne link (`user.customer_profile`)
+    2. Read-only fallback for Django-created CUSTOMER users matching normalized
+       phone_number/username against unlinked Customer records.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return None
+    linked = getattr(user, "customer_profile", None)
+    if linked is not None:
+        return linked
+    if getattr(user, "role", None) != "CUSTOMER":
+        return None
+
+    from apps.core.phone_utils import normalize_indian_mobile
+    from .models import Customer
+
+    candidate_mobiles = []
+    for raw in (getattr(user, "phone_number", ""), getattr(user, "username", "")):
+        norm, is_valid, _ = normalize_indian_mobile(raw)
+        if is_valid and norm not in candidate_mobiles:
+            candidate_mobiles.append(norm)
+
+    for mob in candidate_mobiles:
+        matched = (
+            Customer.objects.filter(user__isnull=True, primary_mobile=mob).first()
+            or Customer.objects.filter(user__isnull=True, contacts__mobile_number=mob).first()
+        )
+        if matched is not None:
+            return matched
+    return None

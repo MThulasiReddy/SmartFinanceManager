@@ -430,3 +430,129 @@ class AuthImportsReportsTests(TestCase):
         self.assertEqual(self.client.delete(f"/api/auth/staff/{super_user.id}/").status_code, 400)
         self.assertEqual(self.client.delete(f"/api/customers/{cust.id}/").status_code, 200)
         self.assertFalse(Customer.objects.filter(id=cust.id).exists())
+
+    def test_django_admin_created_customer_and_admin_authentication_and_portal(self):
+        from django.contrib.auth import authenticate
+        from django.test import Client
+        from apps.customers.models import Customer
+        from apps.loans.models import Loan
+
+        admin_user = User.objects.create_superuser(username="root", password="admin_secret_pw", role="ADMIN")
+        django_client = Client()
+        django_client.force_login(admin_user)
+
+        # Create customer user exactly via Django Admin (username='testuser', phone='9392122345', role='CUSTOMER')
+        add_resp = django_client.post(
+            "/admin/accounts/user/add/",
+            {
+                "username": "testuser",
+                "usable_password": "true",
+                "password1": "cust_secret_99",
+                "password2": "cust_secret_99",
+                "role": "CUSTOMER",
+                "full_name": "test useru",
+                "phone_number": "9392122345",
+                "email": "",
+                "is_superuser": "",
+                "is_staff": "",
+            },
+        )
+        self.assertEqual(add_resp.status_code, 302)
+        testuser = User.objects.get(username="testuser")
+        self.assertTrue(testuser.password.startswith("pbkdf2_"))
+        self.assertNotIn("cust_secret_99", testuser.password)
+        self.assertTrue(testuser.check_password("cust_secret_99"))
+        self.assertTrue(testuser.is_active)
+        self.assertFalse(testuser.is_staff)
+        self.assertFalse(testuser.is_superuser)
+
+        # Verify Django authenticate() directly handles both username and mobile number
+        self.assertEqual(authenticate(username="testuser", password="cust_secret_99"), testuser)
+        self.assertEqual(authenticate(username="9392122345", password="cust_secret_99"), testuser)
+        self.assertEqual(authenticate(username="+91 9392122345", password="cust_secret_99"), testuser)
+        self.assertEqual(authenticate(username="TestUser", password="cust_secret_99"), testuser)
+        self.assertEqual(authenticate(username="root", password="admin_secret_pw"), admin_user)
+        self.assertIsNone(authenticate(username="9392122345", password="wrong_password"))
+
+        # Verify API login logs safely without exposing password/tokens, and accepts mobile + Django username
+        with self.assertLogs("smm.auth", level="INFO") as logs:
+            login_mobile = self.client.post(
+                "/api/auth/login/",
+                {"username": "9392122345 ", "password": "cust_secret_99"},
+                format="json",
+            )
+            login_django_username = self.client.post(
+                "/api/auth/login/",
+                {"username": "testuser", "password": "cust_secret_99"},
+                format="json",
+            )
+            login_formatted = self.client.post(
+                "/api/auth/login/",
+                {"username": "+919392122345", "password": "cust_secret_99"},
+                format="json",
+            )
+            login_admin = self.client.post(
+                "/api/auth/login/",
+                {"username": "root", "password": "admin_secret_pw"},
+                format="json",
+            )
+            login_bad = self.client.post(
+                "/api/auth/login/",
+                {"username": "9392122345", "password": "bad_password"},
+                format="json",
+            )
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn("cust_secret_99", joined_logs)
+        self.assertNotIn("admin_secret_pw", joined_logs)
+        self.assertNotIn("bad_password", joined_logs)
+        self.assertNotIn("eyJ", joined_logs)
+
+        self.assertEqual(login_mobile.status_code, 200)
+        self.assertEqual(login_mobile.json()["user"]["username"], "testuser")
+        self.assertEqual(login_mobile.json()["user"]["role"], "CUSTOMER")
+        self.assertEqual(login_django_username.status_code, 200)
+        self.assertEqual(login_formatted.status_code, 200)
+        self.assertEqual(login_admin.status_code, 200)
+        self.assertTrue(login_admin.json()["user"]["is_superuser"])
+        self.assertEqual(login_bad.status_code, 401)
+        self.assertEqual(login_bad.json()["detail"], "Invalid credentials.")
+
+        # Portal works cleanly even before linking a Customer row
+        cust_api = APIClient()
+        cust_api.credentials(HTTP_AUTHORIZATION=f"Bearer {login_mobile.json()['access']}")
+        portal_unlinked = cust_api.get("/api/portal/me/")
+        self.assertEqual(portal_unlinked.status_code, 200)
+        self.assertFalse(portal_unlinked.json()["has_linked_customer"])
+
+        # When an unlinked Customer record exists with matching mobile 9392122345, portal resolves it read-only
+        cust_row = Customer.objects.create(full_name="Test Borrower", primary_mobile="9392122345")
+        create_loan(
+            validated_data={
+                "customer": cust_row,
+                "loan_type": Loan.LoanType.INTEREST_BASED,
+                "principal_amount": Decimal("5000.00"),
+                "interest_rate": Decimal("3.00"),
+                "monthly_interest_amount": Decimal("150.00"),
+                "loan_start_date": datetime.date(2026, 2, 1),
+            },
+            user=admin_user,
+        )
+        portal_matched = cust_api.get("/api/portal/me/")
+        self.assertEqual(portal_matched.status_code, 200)
+        self.assertTrue(portal_matched.json()["has_linked_customer"])
+        self.assertEqual(portal_matched.json()["customer"]["id"], str(cust_row.id))
+        self.assertEqual(portal_matched.json()["summary"]["outstanding_principal"], "5000.00")
+
+        # Existing Customer DB row remains unmodified (user stays None)
+        cust_row.refresh_from_db()
+        self.assertIsNone(cust_row.user)
+
+        # Inactive customer user is blocked cleanly
+        testuser.is_active = False
+        testuser.save(update_fields=["is_active"])
+        inactive_resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "9392122345", "password": "cust_secret_99"},
+            format="json",
+        )
+        self.assertEqual(inactive_resp.status_code, 401)

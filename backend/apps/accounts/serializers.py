@@ -44,15 +44,23 @@ class UserProfileSerializer(serializers.ModelSerializer):
         ]
 
     def get_customer_id(self, obj):
-        profile = getattr(obj, "customer_profile", None)
+        from apps.customers.services import resolve_customer_for_user
+
+        profile = resolve_customer_for_user(obj)
         return str(profile.id) if profile else None
 
     def get_customer_code(self, obj):
-        profile = getattr(obj, "customer_profile", None)
+        from apps.customers.services import resolve_customer_for_user
+
+        profile = resolve_customer_for_user(obj)
         return profile.customer_code if profile else None
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    default_error_messages = {
+        "no_active_account": "Invalid credentials.",
+    }
+
     @classmethod
     def get_token(cls, user):
         token = super().get_token(user)
@@ -62,18 +70,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         return token
 
     def validate(self, attrs):
-        raw_identifier = (attrs.get(self.username_field) or "").strip()
-        # Allow customers (or admins) to sign in with either username or 10-digit Indian mobile number
-        if raw_identifier and not User.objects.filter(username=raw_identifier).exists():
-            norm_mob, is_valid, _ = normalize_indian_mobile(raw_identifier)
-            if is_valid:
-                matched = (
-                    User.objects.filter(username=norm_mob).first()
-                    or User.objects.filter(phone_number=norm_mob).first()
-                )
-                if matched:
-                    attrs[self.username_field] = matched.username
-
+        attrs[self.username_field] = (attrs.get(self.username_field) or "").strip()
         data = super().validate(attrs)
         data["user"] = UserProfileSerializer(self.user).data
         return data
